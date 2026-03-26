@@ -1,0 +1,39 @@
+# Umgebung
+.env
+.env.*
+.venv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build
+dist/
+build/
+*.egg-info/
+__pycache__/
+*.pyc
+
+# Coverage
+htmlcov/
+.coverage
+coverage.xml
+
+# Models (too large for git)
+*.bin
+*.onnx
+*.pt
+
+# Audio test files (generated)
+tests/fixtures/*.wav
+tests/fixtures/*.mp3
+tests/fixtures/*.m4a
+
+# Temp files
+/tmp/
