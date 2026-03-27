@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# stt - Speech-to-Text CLI wrapper for whisper.cpp
+# Converts audio files to Markdown transcripts using local inference (Metal GPU).
+# Automatically chunks long audio (>10min) to prevent hallucinations.
+
+set -uo pipefail
+
+# --- Configuration ---
+MODEL_DIR="${WHISPER_MODEL_DIR:-$HOME/.local/share/whisper-models}"
+DEFAULT_MODEL="large-v3"
+DEFAULT_LANG="de"
+CHUNK_DURATION=600  # 10 minutes in seconds
+CHUNK_THRESHOLD=660 # Only chunk if longer than 11 minutes
+
+# --- Functions ---
+usage() {
+    cat <<'EOF'
+Usage: stt [OPTIONS] <audio-file> [audio-file...]
+
+Transcribe audio files to Markdown using whisper.cpp (Metal GPU).
+Long files (>10min) are automatically split into chunks to prevent
+hallucinations during silent passages.
+
+Options:
+  -l, --lang LANG       Language code (default: de)
+  -m, --model MODEL     Model name: tiny, base, small, medium, large-v3 (default: large-v3)
+  -o, --output PATH     Output file path (default: <input-basename>.md)
+  -d, --output-dir DIR  Output directory (default: same as input file)
+  -t, --timestamps      Include timestamps in output
+  -r, --raw             Output raw text only (no Markdown formatting)
+  --no-chunk            Disable automatic chunking for long files
+  -h, --help            Show this help
+
+Examples:
+  stt meeting.wav                        # → meeting.md
+  stt -l en interview.mp3                # → interview.md (English)
+  stt -t recording.m4a                   # → with timestamps
+  stt -o /tmp/out.md audio.wav           # → custom output path
+  stt *.wav                              # → batch transcribe
+EOF
+    exit 0
+}
+
+die() { echo "Error: $1" >&2; exit 1; }
+
+check_deps() {
+    command -v whisper-cli >/dev/null 2>&1 || die "whisper-cli not found. Install: brew install whisper-cpp"
+    command -v ffmpeg >/dev/null 2>&1 || die "ffmpeg not found. Install: brew install ffmpeg"
+}
+
+resolve_model() {
+    local model_file="$MODEL_DIR/ggml-${1}.bin"
+    [[ -f "$model_file" ]] || die "Model not found: $model_file\nDownload: curl -L -o '$model_file' 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${1}.bin'"
+    echo "$model_file"
+}
+
+# Get audio duration in seconds
+get_duration() {
+    ffmpeg -i "$1" 2>&1 | grep "Duration" | sed 's/.*Duration: \([^,]*\).*/\1/' | awk -F: '{print int($1)*3600 + int($2)*60 + $3}'
+}
+
+prepare_audio() {
+    local input="$1"
+    local ext="${input##*.}"
+    if [[ "$ext" == "wav" ]]; then
+        local info
+        info=$(ffmpeg -i "$input" 2>&1 || true)
+        if echo "$info" | grep -q "16000 Hz" && echo "$info" | grep -q "mono"; then
+            echo "$input"
+            return
+        fi
+    fi
+    local tmp_wav
+    tmp_wav="/tmp/stt_$(date +%s)_$$.wav"
+    ffmpeg -y -i "$input" -ar 16000 -ac 1 "$tmp_wav" 2>/dev/null || die "Failed to convert: $input"
+    echo "$tmp_wav"
+}
+
+# Adjust timestamps in whisper output by adding an offset in seconds (via awk)
+adjust_timestamps() {
+    local offset_sec="$1"
+    awk -F'[][]' -v off="$offset_sec" '/^\[/ {
+        split($2, parts, / --> /)
+        for (i=1; i<=2; i++) {
+            split(parts[i], t, /[:.]/)
+            total = t[1]*3600 + t[2]*60 + t[3] + off
+            h = int(total/3600)
+            m = int((total%3600)/60)
+            s = total%60
+            parts[i] = sprintf("%02d:%02d:%02d.%s", h, m, s, t[4])
+        }
+        printf "[%s --> %s]%s\n", parts[1], parts[2], $3
+    }'
+}
+
+# Transcribe a long file by splitting into chunks
+transcribe_chunked() {
+    local wav_file="$1"
+    local model_file="$2"
+    local lang="$3"
+
+    local chunk_dir
+    chunk_dir=$(mktemp -d /tmp/stt_chunks_XXXXXX)
+    local result_file
+    result_file=$(mktemp /tmp/stt_result_XXXXXX.txt)
+
+    echo "  Splitting into ${CHUNK_DURATION}s chunks..." >&2
+    ffmpeg -y -i "$wav_file" -f segment -segment_time "$CHUNK_DURATION" -c copy "$chunk_dir/chunk_%03d.wav" 2>/dev/null \
+        || die "Failed to split audio into chunks"
+
+    local chunk_count
+    chunk_count=$(ls "$chunk_dir"/chunk_*.wav 2>/dev/null | wc -l | tr -d ' ')
+    echo "  $chunk_count chunks to process" >&2
+
+    for chunk in "$chunk_dir"/chunk_*.wav; do
+        local idx
+        idx=$(basename "$chunk" .wav | sed 's/chunk_//')
+        local offset_sec=$((10#$idx * CHUNK_DURATION))
+        local chunk_num=$((10#$idx + 1))
+
+        echo "  Chunk $chunk_num/$chunk_count (offset: ${offset_sec}s)..." >&2
+
+        whisper-cli -m "$model_file" -l "$lang" -f "$chunk" --no-prints 2>/dev/null \
+            | adjust_timestamps "$offset_sec" >> "$result_file" \
+            || true
+    done
+
+    # Clean up chunks
+    rm -rf "$chunk_dir"
+
+    cat "$result_file"
+    rm -f "$result_file"
+}
+
+transcribe_file() {
+    local input="$1"
+    local model_file="$2"
+    local lang="$3"
+    local output="$4"
+    local timestamps="$5"
+    local raw="$6"
+    local no_chunk="$7"
+
+    [[ -f "$input" ]] || die "File not found: $input"
+
+    local basename
+    basename=$(basename "$input")
+    basename="${basename%.*}"
+
+    echo "Transcribing: $input" >&2
+
+    # Prepare audio (convert if needed)
+    local wav_file
+    wav_file=$(prepare_audio "$input")
+    local tmp_created=false
+    if [[ "$wav_file" != "$input" ]]; then
+        tmp_created=true
+    fi
+
+    # Decide: single pass or chunked
+    local whisper_output
+    local duration
+    duration=$(get_duration "$wav_file")
+    local duration_int=${duration%.*}
+
+    if [[ "$no_chunk" == "false" && "$duration_int" -gt "$CHUNK_THRESHOLD" ]]; then
+        local duration_min=$((duration_int / 60))
+        echo "  Duration: ${duration_min}min → using chunked transcription" >&2
+        whisper_output=$(transcribe_chunked "$wav_file" "$model_file" "$lang")
+    else
+        whisper_output=$(whisper-cli -m "$model_file" -l "$lang" -f "$wav_file" --no-prints 2>/dev/null) \
+            || die "Transcription failed for: $input"
+    fi
+
+    # Clean up temp file
+    if $tmp_created; then rm -f "$wav_file"; fi
+
+    # Format output
+    local content
+    if [[ "$raw" == "true" ]]; then
+        content=$(echo "$whisper_output" | sed 's/\[.*\] *//' | sed 's/^[[:space:]]*//')
+    elif [[ "$timestamps" == "true" ]]; then
+        content="---
+source: \"$(basename "$input")\"
+date: $(date +%Y-%m-%d)
+type: transcript
+lang: $lang
+model: $model
+---
+
+# Transkript: $basename
+
+$(echo "$whisper_output" | sed 's/^\[/- **[/' | sed 's/\] /]** /')"
+    else
+        content="---
+source: \"$(basename "$input")\"
+date: $(date +%Y-%m-%d)
+type: transcript
+lang: $lang
+model: $model
+---
+
+# Transkript: $basename
+
+$(echo "$whisper_output" | sed 's/\[.*\] *//' | sed 's/^[[:space:]]*//')"
+    fi
+
+    if [[ "$output" == "-" ]]; then
+        echo "$content"
+    else
+        echo "$content" > "$output"
+        echo "Output: $output" >&2
+    fi
+}
+
+# --- Main ---
+check_deps
+
+lang="$DEFAULT_LANG"
+model="$DEFAULT_MODEL"
+output=""
+output_dir=""
+timestamps="false"
+raw="false"
+no_chunk="false"
+files=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -l|--lang)       lang="$2"; shift 2 ;;
+        -m|--model)      model="$2"; shift 2 ;;
+        -o|--output)     output="$2"; shift 2 ;;
+        -d|--output-dir) output_dir="$2"; shift 2 ;;
+        -t|--timestamps) timestamps="true"; shift ;;
+        -r|--raw)        raw="true"; shift ;;
+        --no-chunk)      no_chunk="true"; shift ;;
+        -h|--help)       usage ;;
+        -*)              die "Unknown option: $1" ;;
+        *)               files+=("$1"); shift ;;
+    esac
+done
+
+[[ ${#files[@]} -eq 0 ]] && die "No input files specified. Use -h for help."
+
+model_file=$(resolve_model "$model")
+
+for file in "${files[@]}"; do
+    if [[ -n "$output" && ${#files[@]} -eq 1 ]]; then
+        out_path="$output"
+    else
+        local_basename=$(basename "$file")
+        local_basename="${local_basename%.*}.md"
+        if [[ -n "$output_dir" ]]; then
+            mkdir -p "$output_dir"
+            out_path="$output_dir/$local_basename"
+        else
+            out_path="$(dirname "$file")/$local_basename"
+        fi
+    fi
+
+    transcribe_file "$file" "$model_file" "$lang" "$out_path" "$timestamps" "$raw" "$no_chunk"
+done

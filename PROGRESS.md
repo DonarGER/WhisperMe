@@ -6,7 +6,7 @@ Wird nach jedem abgeschlossenen Task aktualisiert. **Bei Unterbrechung hier weit
 
 | Task | Beschreibung | Status | Branch | Hinweise |
 |------|-------------|--------|--------|----------|
-| 1 | stt-Wrapper migrieren | offen | -- | Bestehender Code in ~/.local/bin/stt |
+| 1 | stt-Wrapper migrieren | done | main | Migriert + Symlink ~/.local/bin/stt → repo |
 | 2 | Integrationstests schreiben | offen | -- | Nach Task 1 |
 | 3 | stt-Wrapper refactoren | offen | -- | Nach Task 2 |
 | 4 | pyannote Diarization | offen | -- | Nach Task 2, parallel mit 3 möglich |
@@ -16,7 +16,7 @@ Wird nach jedem abgeschlossenen Task aktualisiert. **Bei Unterbrechung hier weit
 
 ## Nächster Schritt
 
-Task 1 starten: Bestehenden `stt` Wrapper aus `~/.local/bin/stt` nach `bin/stt` migrieren, Pfade konfigurierbar machen, `bin/download-models` Script erstellen.
+Task 2 starten: Integrationstests schreiben – Bash-basiert, Testfixtures via `say` generieren.
 
 ## Vorarbeiten (vor Repo)
 
@@ -28,4 +28,4 @@ Task 1 starten: Bestehenden `stt` Wrapper aus `~/.local/bin/stt` nach `bin/stt` 
 
 ## Abgeschlossene Tasks
 
-(Wird chronologisch gefüllt)
+- **2026-03-27 Task 1:** stt-Wrapper nach `bin/stt` migriert, `bin/download-models` erstellt, Symlink `~/.local/bin/stt → repo/bin/stt` gesetzt. Transcription-Test erfolgreich.

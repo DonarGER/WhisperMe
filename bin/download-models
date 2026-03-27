@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# download-models - Download whisper.cpp GGML models
+# Models are stored in ~/.local/share/whisper-models/ by default.
+
+set -uo pipefail
+
+MODEL_DIR="${WHISPER_MODEL_DIR:-$HOME/.local/share/whisper-models}"
+BASE_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main"
+
+MODELS=(
+    "tiny"
+    "base"
+    "small"
+    "medium"
+    "large-v3"
+)
+
+usage() {
+    cat <<'EOF'
+Usage: download-models [OPTIONS] [model...]
+
+Download whisper.cpp GGML model files.
+
+Options:
+  -d, --dir DIR    Model directory (default: ~/.local/share/whisper-models)
+  -l, --list       List available models
+  -h, --help       Show this help
+
+Models: tiny, base, small, medium, large-v3
+
+Examples:
+  download-models                  # Download large-v3 (default)
+  download-models large-v3 medium  # Download specific models
+  download-models --list           # Show available models
+EOF
+    exit 0
+}
+
+list_models() {
+    echo "Available models:"
+    for m in "${MODELS[@]}"; do
+        local file="$MODEL_DIR/ggml-${m}.bin"
+        if [[ -f "$file" ]]; then
+            local size
+            size=$(ls -lh "$file" | awk '{print $5}')
+            echo "  $m  [$size] ✓ installed"
+        else
+            echo "  $m"
+        fi
+    done
+    exit 0
+}
+
+download_model() {
+    local name="$1"
+    local file="$MODEL_DIR/ggml-${name}.bin"
+    local url="$BASE_URL/ggml-${name}.bin"
+
+    if [[ -f "$file" ]]; then
+        local size
+        size=$(ls -lh "$file" | awk '{print $5}')
+        echo "Already exists: $file ($size)"
+        return 0
+    fi
+
+    mkdir -p "$MODEL_DIR"
+    echo "Downloading ggml-${name}.bin → $file"
+    curl -L -o "$file" "$url" 2>&1 || {
+        echo "Error: Failed to download $name" >&2
+        rm -f "$file"
+        return 1
+    }
+
+    local size
+    size=$(ls -lh "$file" | awk '{print $5}')
+    echo "Done: $file ($size)"
+}
+
+# --- Main ---
+requested=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -d|--dir)   MODEL_DIR="$2"; shift 2 ;;
+        -l|--list)  list_models ;;
+        -h|--help)  usage ;;
+        -*)         echo "Unknown option: $1" >&2; exit 1 ;;
+        *)          requested+=("$1"); shift ;;
+    esac
+done
+
+# Default to large-v3 if no model specified
+if [[ ${#requested[@]} -eq 0 ]]; then
+    requested=("large-v3")
+fi
+
+for model in "${requested[@]}"; do
+    download_model "$model"
+done
